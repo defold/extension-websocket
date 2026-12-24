@@ -23,7 +23,9 @@ static void AppendRequest(dmArray<char>* request, const char* text)
 {
     uint32_t length = strlen(text);
     if (request->Remaining() < length)
+    {
         request->OffsetCapacity(length - request->Remaining());
+    }
     request->PushArray(text, length);
 }
 
@@ -91,11 +93,15 @@ Result SendClientHandshake(WebsocketConnection* conn, HandshakeRequest* request)
     {
         Result result = CreateClientHandshakeRequest(conn, request);
         if (result != RESULT_OK)
+        {
             return result;
+        }
     }
 
     if (request->m_BytesSent == request->m_Data.Size())
+    {
         return RESULT_OK;
+    }
 
     dmSocket::Result sr = WaitForSocket(conn, dmSocket::SELECTOR_KIND_WRITE, SOCKET_WAIT_TIMEOUT);
     if (dmSocket::RESULT_WOULDBLOCK == sr)
@@ -114,9 +120,13 @@ Result SendClientHandshake(WebsocketConnection* conn, HandshakeRequest* request)
     int sent_bytes = 0;
     sr = Send(conn, request->m_Data.Begin() + request->m_BytesSent, length, &sent_bytes);
     if (sr == dmSocket::RESULT_WOULDBLOCK || sr == dmSocket::RESULT_TRY_AGAIN)
+    {
         return RESULT_WOULDBLOCK;
+    }
     if (sr != dmSocket::RESULT_OK)
+    {
         return SetStatus(conn, RESULT_HANDSHAKE_FAILED, "SendClientHandshake failed: %s", dmSocket::ResultToString(sr));
+    }
 
     request->m_BytesSent += sent_bytes;
     return request->m_BytesSent == request->m_Data.Size() ? RESULT_OK : RESULT_WOULDBLOCK;

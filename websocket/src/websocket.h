@@ -116,7 +116,9 @@ namespace dmWebsocket
         dmArray<char> m_Data;
         uint32_t m_BytesSent;
 
-        HandshakeRequest() : m_BytesSent(0) {}
+        HandshakeRequest() : m_BytesSent(0)
+        {
+        }
     };
 
     struct WebsocketConnection

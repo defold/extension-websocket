@@ -270,7 +270,9 @@ static void ConnectionWorker(void* _conn)
     {
         DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
         if (conn->m_State == STATE_DISCONNECTED)
+        {
             return;
+        }
     }
 
     // Dial can block on DNS or connecting. Keep the mutex available for cancellation.
@@ -279,7 +281,9 @@ static void ConnectionWorker(void* _conn)
     {
         DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
         if (conn->m_State == STATE_DISCONNECTED)
+        {
             return;
+        }
 
         if (dmConnectionPool::RESULT_OK != pool_result)
         {
@@ -316,7 +320,9 @@ static void ConnectionWorker(void* _conn)
             {
                 DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
                 if (conn->m_State == STATE_DISCONNECTED)
+                {
                     return;
+                }
                 if (CheckConnectTimeout(conn))
                 {
                     CLOSE_CONN("Connect sequence timed out");
@@ -350,7 +356,9 @@ static void ConnectionWorker(void* _conn)
         {
             DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
             if (conn->m_State == STATE_DISCONNECTED)
+            {
                 return;
+            }
 
             Result result = ReceiveHeaders(conn);
             if (RESULT_OK == result)
@@ -374,7 +382,9 @@ static void ConnectionWorker(void* _conn)
     {
         DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
         if (conn->m_State == STATE_DISCONNECTED)
+        {
             return;
+        }
 
         // verify handshake headers
         Result result = VerifyHeaders(conn);
@@ -400,7 +410,9 @@ static void ConnectionWorker(void* _conn)
         {
             DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
             if ((STATE_CONNECTED != conn->m_State) && (STATE_DISCONNECTING != conn->m_State))
+            {
                 return;
+            }
 
             int r = WSL_Poll(conn);
             if (0 != r)
@@ -843,7 +855,9 @@ Result PushMessage(WebsocketConnection* conn, MessageType type, int length, cons
     if ((STATE_CONNECTED == conn->m_State) || (STATE_DISCONNECTING == conn->m_State))
     {
         if (conn->m_Messages.Full())
+        {
             conn->m_Messages.OffsetCapacity(conn->m_Messages.Capacity() < 4 ? 4 : conn->m_Messages.Capacity());
+        }
 
         Message msg;
         msg.m_Type = (uint32_t)type;

@@ -1,8 +1,7 @@
 // Include the implementation to exercise the internal lifecycle without starting an engine.
 #include "../websocket/src/websocket.cpp"
 
-#include <atomic>
-#include <thread>
+#include <dmsdk/dlib/atomic.h>
 
 #define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); abort(); } } while (0)
 
@@ -12,7 +11,10 @@ static WebsocketConnection* NewConnection()
 {
     WebsocketConnection* conn = CreateConnection("ws://127.0.0.1:1/");
     if (g_Websocket.m_Connections.Full())
+    {
         g_Websocket.m_Connections.OffsetCapacity(4);
+    }
+
     g_Websocket.m_Connections.Push(conn);
     return conn;
 }
@@ -33,19 +35,24 @@ static void TestUpdateBeforeWorkerStarts()
 struct DelayedWorker
 {
     WebsocketConnection* m_Connection;
-    std::atomic<bool> m_Started;
-    std::atomic<bool> m_Released;
+    int32_atomic_t       m_Started;
+    int32_atomic_t       m_Released;
 
     DelayedWorker(WebsocketConnection* conn)
-    : m_Connection(conn), m_Started(false), m_Released(false) {}
+    : m_Connection(conn), m_Started(0), m_Released(0)
+    {
+    }
+
 };
 
 static void RunDelayedWorker(void* data)
 {
     DelayedWorker* worker = (DelayedWorker*)data;
-    worker->m_Started.store(true);
-    while (!worker->m_Released.load())
-        std::this_thread::yield();
+    dmAtomicIncrement32(&worker->m_Started);
+    while (!dmAtomicGet32(&worker->m_Released))
+    {
+        dmTime::Sleep(0);
+    }
 
     ConnectionWorker(worker->m_Connection);
     DM_MUTEX_SCOPED_LOCK(worker->m_Connection->m_Mutex);
@@ -59,13 +66,15 @@ static void TestDisconnectBeforeWorkerStarts()
     WebsocketConnection* conn = NewConnection();
     DelayedWorker worker(conn);
     conn->m_ConnectionThread = dmThread::New(RunDelayedWorker, 0x80000, &worker, "WSTestDelayed");
-    while (!worker.m_Started.load())
-        std::this_thread::yield();
+    while (!dmAtomicGet32(&worker.m_Started))
+    {
+        dmTime::Sleep(0);
+    }
 
     OnUpdate(0);
     CHECK(g_Websocket.m_Connections.Size() == 1);
     CloseConnection(conn);
-    worker.m_Released.store(true);
+    dmAtomicIncrement32(&worker.m_Released);
     OnUpdate(0);
     CHECK(g_Websocket.m_Connections.Empty());
 }
@@ -73,18 +82,21 @@ static void TestDisconnectBeforeWorkerStarts()
 struct StateWorker
 {
     WebsocketConnection* m_Connection;
-    std::atomic<bool> m_Started;
-    std::atomic<bool> m_Stop;
-    uint32_t m_Transitions;
+    int32_atomic_t       m_Started;
+    int32_atomic_t       m_Stop;
+    uint32_t             m_Transitions;
 
     StateWorker(WebsocketConnection* conn)
-    : m_Connection(conn), m_Started(false), m_Stop(false), m_Transitions(0) {}
+    : m_Connection(conn), m_Started(0), m_Stop(0), m_Transitions(0)
+    {
+    }
+
 };
 
 static void RunStateWorker(void* data)
 {
     StateWorker* worker = (StateWorker*)data;
-    worker->m_Started.store(true);
+    dmAtomicIncrement32(&worker->m_Started);
     do
     {
         SetState(worker->m_Connection, STATE_HANDSHAKE_WRITE);
@@ -92,7 +104,7 @@ static void RunStateWorker(void* data)
         SetState(worker->m_Connection, STATE_CONNECTED);
         ++worker->m_Transitions;
     }
-    while (!worker->m_Stop.load());
+    while (!dmAtomicGet32(&worker->m_Stop));
 }
 
 // Worker transitions and main-thread observations must stay synchronized (also run under TSan).
@@ -101,14 +113,19 @@ static void TestConcurrentStateUpdates()
     WebsocketConnection* conn = NewConnection();
     StateWorker worker(conn);
     conn->m_ConnectionThread = dmThread::New(RunStateWorker, 0x80000, &worker, "WSTestState");
-    while (!worker.m_Started.load())
-        std::this_thread::yield();
+    while (!dmAtomicGet32(&worker.m_Started))
+    {
+        dmTime::Sleep(0);
+    }
 
     // The worker cannot finish before these observations. Do not acquire a worker
     // completion signal before observing state: that would hide a missing lock from TSan.
     for (uint32_t i = 0; i < 1000; ++i)
+    {
         OnUpdate(0);
-    worker.m_Stop.store(true);
+    }
+
+    dmAtomicIncrement32(&worker.m_Stop);
     dmThread::Join(conn->m_ConnectionThread);
     conn->m_ConnectionThread = 0;
     CHECK(worker.m_Transitions > 0);
@@ -167,13 +184,16 @@ static void TestPollBudgetYields()
 struct PingPeer
 {
     WebsocketConnection* m_Connection;
-    uint32_t m_ReadsLeft;
-    uint32_t m_WritesLeft;
-    uint32_t m_PingsReceived;
-    uint32_t m_PongsSent;
+    uint32_t             m_ReadsLeft;
+    uint32_t             m_WritesLeft;
+    uint32_t             m_PingsReceived;
+    uint32_t             m_PongsSent;
 
     PingPeer(WebsocketConnection* conn)
-    : m_Connection(conn), m_ReadsLeft(0), m_WritesLeft(0), m_PingsReceived(0), m_PongsSent(0) {}
+    : m_Connection(conn), m_ReadsLeft(0), m_WritesLeft(0), m_PingsReceived(0), m_PongsSent(0)
+    {
+    }
+
 };
 
 static ssize_t ReceivePingBurst(wslay_event_context_ptr ctx, uint8_t* buffer, size_t length, int flags, void* data)
@@ -194,6 +214,7 @@ static ssize_t ReceivePingBurst(wslay_event_context_ptr ctx, uint8_t* buffer, si
         conn->m_Buffer[i] = (char)0x89; // Unmasked empty PING.
         conn->m_Buffer[i + 1] = 0;
     }
+
     conn->m_BufferSize = size;
     conn->m_HasHandshakeData = 1;
     ssize_t received = WSL_RecvCallback(ctx, buffer, length, flags, conn);
@@ -202,6 +223,7 @@ static ssize_t ReceivePingBurst(wslay_event_context_ptr ctx, uint8_t* buffer, si
         --peer->m_ReadsLeft;
         peer->m_PingsReceived += received / 2;
     }
+
     return received;
 }
 
@@ -213,6 +235,7 @@ static ssize_t SendPongBurst(wslay_event_context_ptr ctx, const uint8_t* buffer,
         wslay_event_set_error(ctx, WSLAY_ERR_WOULDBLOCK);
         return -1;
     }
+
     CHECK(length == 6 && buffer[0] == 0x8a && buffer[1] == 0x80);
     --peer->m_WritesLeft;
     ++peer->m_PongsSent;
@@ -230,7 +253,7 @@ static void TestPingReplyCoalescing()
 {
     WebsocketConnection* conn = NewConnection();
     PingPeer peer(conn);
-    wslay_event_callbacks callbacks = {ReceivePingBurst, SendPongBurst, GeneratePingMask, 0, 0, 0, 0};
+    wslay_event_callbacks callbacks = { ReceivePingBurst, SendPongBurst, GeneratePingMask, 0, 0, 0, 0 };
     CHECK(wslay_event_context_client_init(&conn->m_Ctx, &callbacks, &peer) == 0);
 
     for (uint32_t i = 0; i < 16; ++i)
@@ -248,6 +271,7 @@ static void TestPingReplyCoalescing()
         peer.m_WritesLeft = 32;
         CHECK(WSL_Poll(conn) == 0);
     }
+
     CHECK(wslay_event_get_queued_msg_count(conn->m_Ctx) == 0);
     CHECK(peer.m_PongsSent > 0 && peer.m_PongsSent < peer.m_PingsReceived);
     CHECK(conn->m_Messages.Empty());
@@ -261,14 +285,17 @@ static void TestApplicationBacklogAllowsReceive()
 {
     WebsocketConnection* conn = NewConnection();
     PingPeer peer(conn);
-    wslay_event_callbacks callbacks = {ReceivePingBurst, SendPongBurst, GeneratePingMask, 0, 0, 0, 0};
+    wslay_event_callbacks callbacks = { ReceivePingBurst, SendPongBurst, GeneratePingMask, 0, 0, 0, 0 };
     CHECK(wslay_event_context_client_init(&conn->m_Ctx, &callbacks, &peer) == 0);
     wslay_event_msg msg;
     msg.opcode = WSLAY_BINARY_FRAME;
     msg.msg = (const uint8_t*)"queued";
     msg.msg_length = 6;
     for (uint32_t i = 0; i < 256; ++i)
+    {
         CHECK(wslay_event_queue_msg(conn->m_Ctx, &msg) == 0);
+    }
+
     CHECK(wslay_event_get_queued_msg_count(conn->m_Ctx) == 256);
 
     peer.m_ReadsLeft = 1;
@@ -285,17 +312,20 @@ static void TestApplicationBacklogAllowsReceive()
 struct CapturePeer
 {
     WebsocketConnection* m_Connection;
-    dmArray<uint8_t> m_Input;
-    dmArray<uint8_t> m_Output;
-    uint32_t m_InputOffset;
-    uint32_t m_WritesLeft;
-    uint32_t m_MaxWrite;
-    bool m_Duplex;
-    bool m_Stage;
+    dmArray<uint8_t>     m_Input;
+    dmArray<uint8_t>     m_Output;
+    uint32_t             m_InputOffset;
+    uint32_t             m_WritesLeft;
+    uint32_t             m_MaxWrite;
+    bool                 m_Duplex;
+    bool                 m_Stage;
 
     CapturePeer(WebsocketConnection* conn)
     : m_Connection(conn), m_InputOffset(0), m_WritesLeft(0), m_MaxWrite(64 * 1024),
-      m_Duplex(false), m_Stage(false) {}
+    m_Duplex(false), m_Stage(false)
+    {
+    }
+
 };
 
 static void AppendBytes(dmArray<uint8_t>* data, const uint8_t* bytes, uint32_t size)
@@ -306,6 +336,7 @@ static void AppendBytes(dmArray<uint8_t>* data, const uint8_t* bytes, uint32_t s
         uint32_t doubled = data->Capacity() * 2;
         data->SetCapacity(required > doubled ? required : doubled);
     }
+
     data->PushArray(bytes, size);
 }
 
@@ -313,7 +344,7 @@ static void AppendPing(CapturePeer* peer, const char* payload)
 {
     uint32_t size = strlen(payload);
     CHECK(size <= 125);
-    uint8_t header[] = {0x89, (uint8_t)size};
+    uint8_t header[] = { 0x89, (uint8_t)size };
     AppendBytes(&peer->m_Input, header, sizeof(header));
     AppendBytes(&peer->m_Input, (const uint8_t*)payload, size);
 }
@@ -326,9 +357,13 @@ static ssize_t ReceiveCaptured(wslay_event_context_ptr ctx, uint8_t* buffer, siz
         wslay_event_set_error(ctx, WSLAY_ERR_WOULDBLOCK);
         return -1;
     }
+
     uint32_t size = peer->m_Input.Size() - peer->m_InputOffset;
     if (size > length)
+    {
         size = length;
+    }
+
     WebsocketConnection* conn = peer->m_Connection;
     CHECK(size <= conn->m_BufferCapacity);
     memcpy(conn->m_Buffer, peer->m_Input.Begin() + peer->m_InputOffset, size);
@@ -336,7 +371,10 @@ static ssize_t ReceiveCaptured(wslay_event_context_ptr ctx, uint8_t* buffer, siz
     conn->m_HasHandshakeData = 1;
     ssize_t received = WSL_RecvCallback(ctx, buffer, length, flags, conn);
     if (received > 0)
+    {
         peer->m_InputOffset += received;
+    }
+
     return received;
 }
 
@@ -349,13 +387,17 @@ static ssize_t SendCaptured(wslay_event_context_ptr ctx, const uint8_t* buffer, 
         uint32_t window = peer->m_Stage ? 65536 : 8192;
         uint32_t available = peer->m_Output.Size() < window ? window - peer->m_Output.Size() : 0;
         if (size > available)
+        {
             size = available;
+        }
     }
+
     if (peer->m_WritesLeft == 0 || size == 0)
     {
         wslay_event_set_error(ctx, WSLAY_ERR_WOULDBLOCK);
         return -1;
     }
+
     --peer->m_WritesLeft;
     AppendBytes(&peer->m_Output, buffer, size);
     return size;
@@ -363,7 +405,7 @@ static ssize_t SendCaptured(wslay_event_context_ptr ctx, const uint8_t* buffer, 
 
 static void InitCapture(CapturePeer* peer)
 {
-    wslay_event_callbacks callbacks = {ReceiveCaptured, SendCaptured, GeneratePingMask, 0, 0, 0, 0};
+    wslay_event_callbacks callbacks = { ReceiveCaptured, SendCaptured, GeneratePingMask, 0, 0, 0, 0 };
     CHECK(wslay_event_context_client_init(&peer->m_Connection->m_Ctx, &callbacks, peer) == 0);
 }
 
@@ -399,8 +441,8 @@ static void TestPongPayloadAndPartialWrites()
     peer.m_MaxWrite = 64 * 1024;
     peer.m_WritesLeft = 32;
     CHECK(WSL_Poll(conn) == 0);
-    const uint8_t expected[] = {0x8a, 0x84, 0, 0, 0, 0, 'l', 'a', 's', 't',
-                                0x8a, 0x87, 0, 0, 0, 0, 'l', 'o', 'n', 'g', 'e', 'r', '!'};
+    const uint8_t expected[] = { 0x8a, 0x84, 0, 0, 0, 0, 'l', 'a', 's', 't',
+                                 0x8a, 0x87, 0, 0, 0, 0, 'l', 'o', 'n', 'g', 'e', 'r', '!' };
     CHECK(peer.m_Output.Size() == sizeof(expected));
     CHECK(memcmp(peer.m_Output.Begin(), expected, sizeof(expected)) == 0);
     CHECK(wslay_event_get_queued_msg_count(conn->m_Ctx) == 0);
@@ -418,7 +460,7 @@ static void TestExplicitPongsAndCloseCleanup()
     AppendPing(&peer, "replace");
     conn->m_ReceiveCallsLeft = 32;
     CHECK(wslay_event_recv(conn->m_Ctx) == 0);
-    wslay_event_msg msg = {WSLAY_PONG, (const uint8_t*)"manual", 6};
+    wslay_event_msg msg = { WSLAY_PONG, (const uint8_t*)"manual", 6 };
     CHECK(wslay_event_queue_msg(conn->m_Ctx, &msg) == 0);
     AppendPing(&peer, "");
     conn->m_ReceiveCallsLeft = 32;
@@ -427,8 +469,8 @@ static void TestExplicitPongsAndCloseCleanup()
     CHECK(wslay_event_get_queued_msg_length(conn->m_Ctx) == 6);
     peer.m_WritesLeft = 32;
     CHECK(WSL_Poll(conn) == 0);
-    const uint8_t expected[] = {0x8a, 0x80, 0, 0, 0, 0,
-                                0x8a, 0x86, 0, 0, 0, 0, 'm', 'a', 'n', 'u', 'a', 'l'};
+    const uint8_t expected[] = { 0x8a, 0x80, 0, 0, 0, 0,
+                                 0x8a, 0x86, 0, 0, 0, 0, 'm', 'a', 'n', 'u', 'a', 'l' };
     CHECK(peer.m_Output.Size() == sizeof(expected));
     CHECK(memcmp(peer.m_Output.Begin(), expected, sizeof(expected)) == 0);
 
@@ -460,15 +502,18 @@ static void TestPingsDuringDuplexTransfer()
     payload.SetCapacity(size);
     payload.SetSize(size);
     memset(payload.Begin(), 'c', size);
-    wslay_event_msg msg = {WSLAY_BINARY_FRAME, payload.Begin(), size};
+    wslay_event_msg msg = { WSLAY_BINARY_FRAME, payload.Begin(), size };
     CHECK(wslay_event_queue_msg(conn->m_Ctx, &msg) == 0);
     peer.m_WritesLeft = 32;
     CHECK(wslay_event_send(conn->m_Ctx) == 0);
     CHECK(peer.m_Output.Size() == 8192);
 
     for (uint32_t i = 0; i < 256; ++i)
+    {
         AppendPing(&peer, "");
-    const uint8_t header[] = {0x82, 127, 0, 0, 0, 0, 0, 0x40, 0, 0};
+    }
+
+    const uint8_t header[] = { 0x82, 127, 0, 0, 0, 0, 0, 0x40, 0, 0 };
     AppendBytes(&peer.m_Input, header, sizeof(header));
     AppendBytes(&peer.m_Input, payload.Begin(), payload.Size());
     peer.m_Stage = true;
@@ -478,6 +523,7 @@ static void TestPingsDuringDuplexTransfer()
         CHECK(WSL_Poll(conn) == 0);
         CHECK(wslay_event_get_queued_msg_count(conn->m_Ctx) <= 3);
     }
+
     CHECK(peer.m_InputOffset == peer.m_Input.Size());
     CHECK(wslay_event_get_queued_msg_count(conn->m_Ctx) == 0);
     CHECK(peer.m_Output.Size() == 14 + size + 6);
