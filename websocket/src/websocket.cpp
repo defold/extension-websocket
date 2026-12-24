@@ -141,6 +141,7 @@ static bool CheckConnectTimeout(WebsocketConnection* conn)
 
 void SetState(WebsocketConnection* conn, State state)
 {
+    DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
     State prev_state = conn->m_State;
     if (prev_state != state)
     {
@@ -164,6 +165,7 @@ static bool IsConnectionValid(WebsocketConnection* conn)
 
 static void CloseConnection(WebsocketConnection* conn)
 {
+    DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
     // we want it to send this message in the polling
     if (conn->m_State == STATE_CONNECTED)
     {
@@ -194,6 +196,7 @@ static void CloseConnection(WebsocketConnection* conn)
 
 Result SetStatus(WebsocketConnection* conn, Result status, const char* format, ...)
 {
+    DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
     if (conn->m_Status == RESULT_OK)
     {
         va_list lst;
@@ -264,51 +267,27 @@ static void ConnectionWorker(void* _conn)
 {
     WebsocketConnection* conn = (WebsocketConnection*)_conn;
 
-    // create and connect socket
-    SetState(conn, STATE_CONNECTING);
-    dmSocket::Result sr;
-    dmConnectionPool::Result pool_result = dmConnectionPool::Dial(g_Websocket.m_Pool, conn->m_Url.m_Hostname, conn->m_Url.m_Port, conn->m_SSL, g_Websocket.m_Timeout, &conn->m_Connection, &sr);
-    if (dmConnectionPool::RESULT_OK != pool_result)
     {
-        CLOSE_CONN("Failed to open connection: %s", dmSocket::ResultToString(sr));
-        return;
-    }
-    if (CheckConnectTimeout(conn))
-    {
-        CLOSE_CONN("Connect sequence timed out");
-        return;
-    }
-    if (!IsConnectionValid(conn))
-    {
-        return;
-    }
-    
-    // socket configuration
-    conn->m_Socket = dmConnectionPool::GetSocket(g_Websocket.m_Pool, conn->m_Connection);
-    conn->m_SSLSocket = dmConnectionPool::GetSSLSocket(g_Websocket.m_Pool, conn->m_Connection);
-    dmSocket::SetNoDelay(conn->m_Socket, true);
-    dmSocket::SetBlocking(conn->m_Socket, false);
-    // Don't go lower than 1000 microseconds since this value will be divided by 1000
-    // in the socket code and we'll then get a timeout of 0 which means the socket
-    // will block indefinitely
-    dmSocket::SetReceiveTimeout(conn->m_Socket, 1000);
-    if (conn->m_SSLSocket)
-    {
-        dmSSLSocket::SetReceiveTimeout(conn->m_SSLSocket, 1000);
+        DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
+        if (conn->m_State == STATE_DISCONNECTED)
+        {
+            return;
+        }
     }
 
-    // send handshake
-    SetState(conn, STATE_HANDSHAKE_WRITE);
-    while (true)
+    // Dial can block on DNS or connecting. Keep the mutex available for cancellation.
+    dmSocket::Result sr;
+    dmConnectionPool::Result pool_result = dmConnectionPool::Dial(g_Websocket.m_Pool, conn->m_Url.m_Hostname, conn->m_Url.m_Port, conn->m_SSL, g_Websocket.m_Timeout, &conn->m_Connection, &sr);
     {
-        Result result = SendClientHandshake(conn);
-        if (RESULT_OK == result)
+        DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
+        if (conn->m_State == STATE_DISCONNECTED)
         {
-            break;
+            return;
         }
-        if (RESULT_WOULDBLOCK != result)
+
+        if (dmConnectionPool::RESULT_OK != pool_result)
         {
-            CLOSE_CONN("Failed sending handshake: %d", result);
+            CLOSE_CONN("Failed to open connection: %s", dmSocket::ResultToString(sr));
             return;
         }
         if (CheckConnectTimeout(conn))
@@ -316,73 +295,134 @@ static void ConnectionWorker(void* _conn)
             CLOSE_CONN("Connect sequence timed out");
             return;
         }
-        if (!IsConnectionValid(conn))
+
+        // socket configuration
+        conn->m_Socket = dmConnectionPool::GetSocket(g_Websocket.m_Pool, conn->m_Connection);
+        conn->m_SSLSocket = dmConnectionPool::GetSSLSocket(g_Websocket.m_Pool, conn->m_Connection);
+        dmSocket::SetNoDelay(conn->m_Socket, true);
+        dmSocket::SetBlocking(conn->m_Socket, false);
+        // Don't go lower than 1000 microseconds since this value will be divided by 1000
+        // in the socket code and we'll then get a timeout of 0 which means the socket
+        // will block indefinitely
+        dmSocket::SetReceiveTimeout(conn->m_Socket, 1000);
+        if (conn->m_SSLSocket)
         {
-            return;
+            dmSSLSocket::SetReceiveTimeout(conn->m_SSLSocket, 1000);
         }
-        dmTime::Sleep(10*1000);
+        SetState(conn, STATE_HANDSHAKE_WRITE);
+    }
+
+    // Build the request once and retain partial-write progress until it is sent.
+    {
+        HandshakeRequest request;
+        while (true)
+        {
+            {
+                DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
+                if (conn->m_State == STATE_DISCONNECTED)
+                {
+                    return;
+                }
+                if (CheckConnectTimeout(conn))
+                {
+                    CLOSE_CONN("Connect sequence timed out");
+                    return;
+                }
+
+                Result result = SendClientHandshake(conn, &request);
+                if (RESULT_OK == result)
+                {
+                    SetState(conn, STATE_HANDSHAKE_READ);
+                    break;
+                }
+                if (RESULT_WOULDBLOCK != result)
+                {
+                    CLOSE_CONN("Failed sending handshake: %d", result);
+                    return;
+                }
+                if (CheckConnectTimeout(conn))
+                {
+                    CLOSE_CONN("Connect sequence timed out");
+                    return;
+                }
+            }
+            dmTime::Sleep(10*1000);
+        }
     }
 
     // read handshake
-    SetState(conn, STATE_HANDSHAKE_READ);
     while (true)
     {
-        Result result = ReceiveHeaders(conn);
-        if (RESULT_OK == result)
         {
-            break;
-        }
-        if (RESULT_WOULDBLOCK != result)
-        {
-            CLOSE_CONN("Failed receiving handshake headers. %d", result);
-            return;
-        }
-        if (CheckConnectTimeout(conn))
-        {
-            CLOSE_CONN("Connect sequence timed out");
-            return;
-        }
-        if (!IsConnectionValid(conn))
-        {
-            return;
+            DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
+            if (conn->m_State == STATE_DISCONNECTED)
+            {
+                return;
+            }
+
+            Result result = ReceiveHeaders(conn);
+            if (RESULT_OK == result)
+            {
+                break;
+            }
+            if (RESULT_WOULDBLOCK != result)
+            {
+                CLOSE_CONN("Failed receiving handshake headers. %d", result);
+                return;
+            }
+            if (CheckConnectTimeout(conn))
+            {
+                CLOSE_CONN("Connect sequence timed out");
+                return;
+            }
         }
         dmTime::Sleep(10*1000);
     }
 
-    // verify handshake headers
-    Result result = VerifyHeaders(conn);
-    if (RESULT_OK != result)
     {
-        CLOSE_CONN("Failed verifying handshake headers:\n%s\n\n", conn->m_Buffer);
-        return;
-    }
+        DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
+        if (conn->m_State == STATE_DISCONNECTED)
+        {
+            return;
+        }
 
-    // initialise wslay
-    int r = WSL_Init(&conn->m_Ctx, g_Websocket.m_BufferSize, (void*)conn);
-    if (0 != r)
-    {
-        CLOSE_CONN("Failed initializing wslay: %s", WSL_ResultToString(r));
-        return;
+        // verify handshake headers
+        Result result = VerifyHeaders(conn);
+        if (RESULT_OK != result)
+        {
+            CLOSE_CONN("Failed verifying handshake headers:\n%s\n\n", conn->m_Buffer);
+            return;
+        }
+
+        // initialise wslay
+        int r = WSL_Init(&conn->m_Ctx, g_Websocket.m_BufferSize, (void*)conn);
+        if (0 != r)
+        {
+            CLOSE_CONN("Failed initializing wslay: %s", WSL_ResultToString(r));
+            return;
+        }
+        SetState(conn, STATE_CONNECTED);
     }
 
     // poll for messages
-    SetState(conn, STATE_CONNECTED);
-    while ((STATE_CONNECTED == conn->m_State) || (STATE_DISCONNECTING == conn->m_State))
+    while (true)
     {
-        int r = WSL_Poll(conn->m_Ctx);
-        if (0 != r)
         {
-            CLOSE_CONN("Websocket closing for %s (%s)", conn->m_Url.m_Hostname, WSL_ResultToString(r));
-            return;
-        }
-        if (!IsConnectionValid(conn))
-        {
-            return;
+            DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
+            if ((STATE_CONNECTED != conn->m_State) && (STATE_DISCONNECTING != conn->m_State))
+            {
+                return;
+            }
+
+            int r = WSL_Poll(conn);
+            if (0 != r)
+            {
+                CLOSE_CONN("Websocket closing for %s (%s)", conn->m_Url.m_Hostname, WSL_ResultToString(r));
+                return;
+            }
         }
         dmTime::Sleep(10*1000);
     }
-
-    SetState(conn, STATE_DISCONNECTED);
 }
 
 static void CreateConnectionWslay(WebsocketConnection* conn)
@@ -418,7 +458,8 @@ static WebsocketConnection* CreateConnection(const char* url)
     conn->m_HasHandshakeData = 0;
     conn->m_HandshakeResponse = 0;
     conn->m_ConnectionThread = 0;
-    conn->m_State = STATE_DISCONNECTED;
+    conn->m_State = STATE_CONNECTING;
+    conn->m_PreviousState = STATE_CONNECTING;
 
     return conn;
 }
@@ -436,10 +477,7 @@ static void StartConnection(WebsocketConnection* conn)
 
 static void DestroyConnection(WebsocketConnection* conn)
 {
-    {
-        DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
-        SetState(conn, STATE_DISCONNECTED);
-    }
+    SetState(conn, STATE_DISCONNECTED);
 
     // Join before freeing any resources the worker thread may still be accessing
     if (conn->m_ConnectionThread)
@@ -540,7 +578,6 @@ static int LuaDisconnect(lua_State* L)
 
     if (IsConnectionValid(conn))
     {
-        DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
         CloseConnection(conn);
     }
     return 0;
@@ -561,9 +598,6 @@ static int LuaSend(lua_State* L)
     if (!IsConnectionValid(conn))
         return DM_LUA_ERROR("Invalid connection");
 
-    if (conn->m_State != STATE_CONNECTED)
-        return DM_LUA_ERROR("Connection isn't connected");
-
     size_t string_length = 0;
     const char* string = luaL_checklstring(L, 2, &string_length);
 
@@ -574,26 +608,37 @@ static int LuaSend(lua_State* L)
     msg.opcode = write_mode;
     msg.msg = (const uint8_t*)string;
     msg.msg_length = string_length;
-
-    wslay_event_queue_msg(conn->m_Ctx, &msg); // it makes a copy of the data
 #else
-    EMSCRIPTEN_RESULT result;
     int write_mode = dmScript::CheckTableNumber(L, 3, "type", DATA_TYPE_BINARY);
-    if (write_mode == DATA_TYPE_BINARY)
-    {
-        result = emscripten_websocket_send_binary(conn->m_WS, (void*)string, string_length);
-    }
-    else
-    {
-        result = emscripten_websocket_send_utf8_text(conn->m_WS, string);
-    }
-    if (result)
-    {
-        CLOSE_CONN("Failed to send on websocket");
-    }
 #endif
 
-    return 0;
+    {
+        DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
+        if (conn->m_State == STATE_CONNECTED)
+        {
+#if defined(HAVE_WSLAY)
+            wslay_event_queue_msg(conn->m_Ctx, &msg); // it makes a copy of the data
+#else
+            EMSCRIPTEN_RESULT result;
+            if (write_mode == DATA_TYPE_BINARY)
+            {
+                result = emscripten_websocket_send_binary(conn->m_WS, (void*)string, string_length);
+            }
+            else
+            {
+                result = emscripten_websocket_send_utf8_text(conn->m_WS, string);
+            }
+            if (result)
+            {
+                CLOSE_CONN("Failed to send on websocket");
+            }
+#endif
+            return 0;
+        }
+    }
+
+    // Lua errors longjmp, so release the mutex before reporting the error.
+    return DM_LUA_ERROR("Connection isn't connected");
 }
 
 void HandleCallback(WebsocketConnection* conn, int event, int msg_offset, int msg_length)
@@ -810,7 +855,9 @@ Result PushMessage(WebsocketConnection* conn, MessageType type, int length, cons
     if ((STATE_CONNECTED == conn->m_State) || (STATE_DISCONNECTING == conn->m_State))
     {
         if (conn->m_Messages.Full())
-            conn->m_Messages.OffsetCapacity(4);
+        {
+            conn->m_Messages.OffsetCapacity(conn->m_Messages.Capacity() < 4 ? 4 : conn->m_Messages.Capacity());
+        }
 
         Message msg;
         msg.m_Type = (uint32_t)type;
@@ -820,7 +867,9 @@ Result PushMessage(WebsocketConnection* conn, MessageType type, int length, cons
 
         if ((conn->m_BufferSize + length) >= conn->m_BufferCapacity)
         {
-            conn->m_BufferCapacity = conn->m_BufferSize + length + 1;
+            uint32_t required = conn->m_BufferSize + length + 1;
+            uint32_t doubled = conn->m_BufferCapacity * 2;
+            conn->m_BufferCapacity = required > doubled ? required : doubled;
             conn->m_Buffer = (char*)realloc(conn->m_Buffer, conn->m_BufferCapacity);
         }
         // append to the end of the buffer
@@ -844,10 +893,11 @@ static dmExtension::Result OnUpdate(dmExtension::Params* params)
     {
         WebsocketConnection* conn = g_Websocket.m_Connections[i];
 
-        if (STATE_DISCONNECTED == conn->m_State)
+        bool destroy = false;
         {
+            DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
+            if (STATE_DISCONNECTED == conn->m_State)
             {
-                DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
                 if (RESULT_OK != conn->m_Status)
                 {
                     HandleCallback(conn, EVENT_ERROR, 0, conn->m_BufferSize);
@@ -857,55 +907,60 @@ static dmExtension::Result OnUpdate(dmExtension::Params* params)
                 {
                     HandleCallback(conn, EVENT_DISCONNECTED, 0, conn->m_BufferSize);
                 }
+                destroy = true;
+            }
+            else if ((STATE_CONNECTED == conn->m_State) || (STATE_DISCONNECTING == conn->m_State))
+            {
+                // transitioned to the connected state?
+                if ((conn->m_State != conn->m_PreviousState) && (STATE_CONNECTED == conn->m_State))
+                {
+                    HandleCallback(conn, EVENT_CONNECTED, 0, 0);
+                }
+
+                uint32_t offset = 0;
+                for (uint32_t i = 0; i < conn->m_Messages.Size(); ++i)
+                {
+                    const Message& msg = conn->m_Messages[i];
+
+                    if (EVENT_DISCONNECTED == msg.m_Type)
+                    {
+                        conn->m_Status = RESULT_OK;
+                        // close the connection and immediately transition to the DISCONNECTED
+                        // state
+                        SetState(conn, STATE_DISCONNECTED);
+                        conn->m_CloseCode = msg.m_Code;
+                        break;
+                    }
+
+                    HandleCallback(conn, EVENT_MESSAGE, offset, msg.m_Length);
+                    offset += msg.m_Length;
+                }
+                conn->m_Messages.SetSize(0);
+                conn->m_BufferSize = 0;
+            }
+            else if (STATE_CONNECTING == conn->m_State)
+            {
+#if defined(__EMSCRIPTEN__)
+                if (CheckConnectTimeout(conn))
+                {
+                    CLOSE_CONN("Connect sequence timed out");
+                    continue;
+                }
+#endif
             }
 
+            conn->m_PreviousState = conn->m_State;
+        }
+
+        // Release the mutex before joining the worker and deleting the connection.
+        if (destroy)
+        {
             g_Websocket.m_Connections.EraseSwap(i);
             --i;
             --size;
             DestroyConnection(conn);
+            continue;
         }
-        else if ((STATE_CONNECTED == conn->m_State) || (STATE_DISCONNECTING == conn->m_State))
-        {
-            DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
-            // transitioned to the connected state?
-            if ((conn->m_State != conn->m_PreviousState) && (STATE_CONNECTED == conn->m_State))
-            {
-                HandleCallback(conn, EVENT_CONNECTED, 0, 0);
-            }
-
-            uint32_t offset = 0;
-            for (uint32_t i = 0; i < conn->m_Messages.Size(); ++i)
-            {
-                const Message& msg = conn->m_Messages[i];
-
-                if (EVENT_DISCONNECTED == msg.m_Type)
-                {
-                    conn->m_Status = RESULT_OK;
-                    // close the connection and immediately transition to the DISCONNECTED
-                    // state
-                    SetState(conn, STATE_DISCONNECTED);
-                    conn->m_CloseCode = msg.m_Code;
-                    break;
-                }
-
-                HandleCallback(conn, EVENT_MESSAGE, offset, msg.m_Length);
-                offset += msg.m_Length;
-            }
-            conn->m_Messages.SetSize(0);
-            conn->m_BufferSize = 0;
-        }
-        else if (STATE_CONNECTING == conn->m_State)
-        {
-#if defined(__EMSCRIPTEN__)
-            if (CheckConnectTimeout(conn))
-            {
-                CLOSE_CONN("Connect sequence timed out");
-                continue;
-            }
-#endif
-        }
-
-        conn->m_PreviousState = conn->m_State;
     }
 
     return dmExtension::RESULT_OK;

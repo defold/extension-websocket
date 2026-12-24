@@ -1,0 +1,13 @@
+[project]
+title = WebSocket backpressure test
+
+[bootstrap]
+main_collection = /main.collectionc
+
+[display]
+width = 64
+height = 64
+focus_on_show = 0
+
+[websocket]
+debug = disabled

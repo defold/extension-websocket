@@ -1,0 +1,87 @@
+local socket = require("socket")
+local mode = sys.get_config_string("test.mode")
+
+local function finish(self)
+    if not self.ticked or not self.closed then return end
+    if mode == "timeout" then
+        assert(self.error and self.error:find("timed out"), "missing timeout error")
+    else
+        assert(not self.error, self.error)
+    end
+    if mode == "resume" then assert(self.echoed, "missing echo after partial writes") end
+    if mode == "stream" then assert(self.messages and self.messages > 0, "missing streamed frames") end
+    if mode == "ping" then assert(self.pongs, "missing PONG completion") end
+    if mode == "duplex" or mode == "ping_duplex" then assert(self.duplex, "missing duplex completion") end
+    print("BACKPRESSURE_PASS", mode)
+    self.control:close()
+    sys.exit(0)
+end
+
+local function on_websocket(self, conn, data)
+    if data.event == websocket.EVENT_ERROR then
+        self.error = data.message
+    elseif data.event == websocket.EVENT_DISCONNECTED then
+        self.closed = true
+        finish(self)
+    elseif data.event == websocket.EVENT_CONNECTED then
+        local duplex = mode == "duplex" or mode == "ping_duplex"
+        assert(mode == "resume" or mode == "stream" or mode == "ping" or duplex, "blocked handshake unexpectedly connected")
+        if mode == "stream" or mode == "ping" then
+            assert(self.control:send("connected\n"))
+        else
+            self.payload = duplex and string.rep("d", 4 * 1024 * 1024) or string.rep("e", 2 * 1024 * 1024)
+            websocket.send(conn, self.payload)
+            if duplex then
+                for _ = 1, 255 do websocket.send(conn, "q") end
+                assert(self.control:send("connected\n"))
+            end
+        end
+    elseif data.event == websocket.EVENT_MESSAGE then
+        if mode == "stream" then
+            assert(data.message == "", "unexpected stream payload")
+            self.messages = (self.messages or 0) + 1
+        elseif mode == "ping" then
+            assert(data.message == "pings-done", "missing PONGs")
+            self.pongs = true
+            websocket.disconnect(conn)
+        elseif mode == "duplex" or mode == "ping_duplex" then
+            if data.message == "duplex-done" then
+                assert(self.duplex_received, "missing incoming duplex message")
+                self.duplex = true
+                websocket.disconnect(conn)
+            else
+                assert(data.message == self.payload, "bad duplex data")
+                self.duplex_received = true
+            end
+        else
+            assert(data.message == self.payload, "bad echo")
+            self.echoed = true
+            websocket.disconnect(conn)
+        end
+    end
+end
+
+function init(self)
+    local port = sys.get_config_int("test.port")
+    local control_port = sys.get_config_int("test.control")
+    local scheme = sys.get_config_string("test.scheme", "ws")
+    local size = sys.get_config_int("test.header_size")
+    self.conn = websocket.connect(scheme .. "://127.0.0.1:" .. port .. "/", {
+        timeout = mode == "timeout" and 200 or 8000,
+        headers = "X-Fill: " .. string.rep("x", size) .. "\r\n",
+        protocol = "backpressure",
+    }, on_websocket)
+
+    -- Release init only after the peer has received the beginning of the request.
+    self.control = assert(socket.tcp())
+    assert(self.control:settimeout(5))
+    assert(self.control:connect("127.0.0.1", control_port))
+    assert(self.control:receive("*l") == "ready")
+    timer.delay(0.3, false, function()
+        if mode == "cancel" or mode == "stream" then websocket.disconnect(self.conn) end
+        self.ticked = true
+        assert(self.control:send("alive\n"))
+        finish(self)
+    end)
+    timer.delay(9, false, function() error("backpressure test did not finish") end)
+end
