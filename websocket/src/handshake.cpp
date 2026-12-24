@@ -19,14 +19,15 @@ static void CreateKey(uint8_t* key, size_t len)
     }
 }
 
-#define WS_SENDALL(s) \
-    sr = Send(conn, s, strlen(s), 0);\
-    if (sr != dmSocket::RESULT_OK)\
-    {\
-        goto bail;\
-    }\
+static void AppendRequest(dmArray<char>* request, const char* text)
+{
+    uint32_t length = strlen(text);
+    if (request->Remaining() < length)
+        request->OffsetCapacity(length - request->Remaining());
+    request->PushArray(text, length);
+}
 
-static Result SendClientHandshakeHeaders(WebsocketConnection* conn)
+static Result CreateClientHandshakeRequest(WebsocketConnection* conn, HandshakeRequest* request)
 {
     CreateKey(conn->m_Key, sizeof(conn->m_Key));
 
@@ -42,58 +43,60 @@ static Result SendClientHandshakeHeaders(WebsocketConnection* conn)
     if (!(conn->m_Url.m_Port == 80 || conn->m_Url.m_Port == 443))
         dmSnPrintf(port, sizeof(port), ":%d", conn->m_Url.m_Port);
 
-    dmSocket::Result sr;
-    WS_SENDALL("GET ");
+    dmArray<char>* data = &request->m_Data;
+    AppendRequest(data, "GET ");
     if (conn->m_Url.m_Path[0] == '\0') {
-        WS_SENDALL("/"); // Default to / for empty path
+        AppendRequest(data, "/"); // Default to / for empty path
     } else {
-        WS_SENDALL(conn->m_Url.m_Path);
+        AppendRequest(data, conn->m_Url.m_Path);
     }
-    WS_SENDALL(" HTTP/1.1\r\n");
-    WS_SENDALL("Host: ");
-    WS_SENDALL(conn->m_Url.m_Hostname);
-    WS_SENDALL(port);
-    WS_SENDALL("\r\n");
-    WS_SENDALL("Upgrade: websocket\r\n");
-    WS_SENDALL("Connection: Upgrade\r\n");
-    WS_SENDALL("Sec-WebSocket-Key: ");
-    WS_SENDALL(encoded_key);
-    WS_SENDALL("\r\n");
-    WS_SENDALL("Sec-WebSocket-Version: 13\r\n");
+    AppendRequest(data, " HTTP/1.1\r\n");
+    AppendRequest(data, "Host: ");
+    AppendRequest(data, conn->m_Url.m_Hostname);
+    AppendRequest(data, port);
+    AppendRequest(data, "\r\n");
+    AppendRequest(data, "Upgrade: websocket\r\n");
+    AppendRequest(data, "Connection: Upgrade\r\n");
+    AppendRequest(data, "Sec-WebSocket-Key: ");
+    AppendRequest(data, encoded_key);
+    AppendRequest(data, "\r\n");
+    AppendRequest(data, "Sec-WebSocket-Version: 13\r\n");
 
     if (conn->m_CustomHeaders)
     {
-        WS_SENDALL(conn->m_CustomHeaders);
+        AppendRequest(data, conn->m_CustomHeaders);
         // make sure we ended with '\r\n'
         int len = strlen(conn->m_CustomHeaders);
         bool ended_with_sentinel = len >= 2 && conn->m_CustomHeaders[len - 2] == '\r' && conn->m_CustomHeaders[len - 1] == '\n';
         if (!ended_with_sentinel)
         {
-            WS_SENDALL("\r\n");
+            AppendRequest(data, "\r\n");
         }
     }
 
     if (conn->m_Protocol) {
-        WS_SENDALL("Sec-WebSocket-Protocol: ");
-        WS_SENDALL(conn->m_Protocol);
-        WS_SENDALL("\r\n");
+        AppendRequest(data, "Sec-WebSocket-Protocol: ");
+        AppendRequest(data, conn->m_Protocol);
+        AppendRequest(data, "\r\n");
     }
 
-    WS_SENDALL("\r\n");
-
-bail:
-    if (sr != dmSocket::RESULT_OK)
-    {
-        return SetStatus(conn, RESULT_HANDSHAKE_FAILED, "SendClientHandshake failed: %s", dmSocket::ResultToString(sr));
-    }
+    AppendRequest(data, "\r\n");
 
     return RESULT_OK;
 }
 
-#undef WS_SENDALL
-
-Result SendClientHandshake(WebsocketConnection* conn)
+Result SendClientHandshake(WebsocketConnection* conn, HandshakeRequest* request)
 {
+    if (request->m_Data.Empty())
+    {
+        Result result = CreateClientHandshakeRequest(conn, request);
+        if (result != RESULT_OK)
+            return result;
+    }
+
+    if (request->m_BytesSent == request->m_Data.Size())
+        return RESULT_OK;
+
     dmSocket::Result sr = WaitForSocket(conn, dmSocket::SELECTOR_KIND_WRITE, SOCKET_WAIT_TIMEOUT);
     if (dmSocket::RESULT_WOULDBLOCK == sr)
     {
@@ -104,7 +107,19 @@ Result SendClientHandshake(WebsocketConnection* conn)
         return SetStatus(conn, RESULT_HANDSHAKE_FAILED, "Connection not ready for sending data: %s", dmSocket::ResultToString(sr));
     }
 
-    return SendClientHandshakeHeaders(conn);
+    // Send at most one chunk while holding the connection mutex. Preserve both the
+    // request (including its key) and offset when the socket needs another update.
+    uint32_t remaining = request->m_Data.Size() - request->m_BytesSent;
+    int length = remaining < 64 * 1024 ? remaining : 64 * 1024;
+    int sent_bytes = 0;
+    sr = Send(conn, request->m_Data.Begin() + request->m_BytesSent, length, &sent_bytes);
+    if (sr == dmSocket::RESULT_WOULDBLOCK || sr == dmSocket::RESULT_TRY_AGAIN)
+        return RESULT_WOULDBLOCK;
+    if (sr != dmSocket::RESULT_OK)
+        return SetStatus(conn, RESULT_HANDSHAKE_FAILED, "SendClientHandshake failed: %s", dmSocket::ResultToString(sr));
+
+    request->m_BytesSent += sent_bytes;
+    return request->m_BytesSent == request->m_Data.Size() ? RESULT_OK : RESULT_WOULDBLOCK;
 }
 
 

@@ -121,6 +121,8 @@ struct wslay_event_context {
   struct wslay_queue/*<wslay_omsg*>*/ *send_queue;
   /* Queue for control frames */
   struct wslay_queue/*<wslay_omsg*>*/ *send_ctrl_queue;
+  /* Borrowed pointer to the queued automatic Pong, never an in-flight frame. */
+  struct wslay_event_omsg *pending_pong;
   /* Size of send_queue + size of send_ctrl_queue */
   size_t queued_msg_count;
   /* The sum of message length in send_queue */

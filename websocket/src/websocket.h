@@ -111,12 +111,21 @@ namespace dmWebsocket
         HttpHeader* GetHeader(const char* header);
     };
 
+    struct HandshakeRequest
+    {
+        dmArray<char> m_Data;
+        uint32_t m_BytesSent;
+
+        HandshakeRequest() : m_BytesSent(0) {}
+    };
 
     struct WebsocketConnection
     {
         dmScript::LuaCallbackInfo*      m_Callback;
 #if defined(HAVE_WSLAY)
         wslay_event_context_ptr         m_Ctx;
+        uint32_t                        m_ReceiveCallsLeft;
+        uint32_t                        m_SendCallsLeft;
 #endif
 #if defined(__EMSCRIPTEN__)
         EMSCRIPTEN_WEBSOCKET_T          m_WS;
@@ -127,7 +136,7 @@ namespace dmWebsocket
         dmSSLSocket::Socket             m_SSLSocket;
         dmThread::Thread                m_ConnectionThread;
         dmArray<Message>                m_Messages; // lengths of the messages in the data buffer
-        dmMutex::HMutex                 m_Mutex;    // lock m_Messages and m_Buffer
+        dmMutex::HMutex                 m_Mutex;    // lock state, messages, buffer and wslay context
         uint64_t                        m_ConnectTimeout;
         uint8_t                         m_Key[16];
         const char*                     m_Protocol;
@@ -152,16 +161,16 @@ namespace dmWebsocket
     Result SetStatus(WebsocketConnection* conn, Result status, const char* fmt, ...);
 #endif
 
-    // Set socket state
+    // Set socket state (locks m_Mutex)
     void SetState(WebsocketConnection* conn, State state);
 
-    // Communication
+    // Communication (Send makes one nonblocking attempt and reports partial progress)
     dmSocket::Result Send(WebsocketConnection* conn, const char* buffer, int length, int* out_sent_bytes);
     dmSocket::Result Receive(WebsocketConnection* conn, void* buffer, int length, int* received_bytes);
     dmSocket::Result WaitForSocket(WebsocketConnection* conn, dmSocket::SelectorKind kind, int timeout);
 
     // Handshake
-    Result SendClientHandshake(WebsocketConnection* conn);
+    Result SendClientHandshake(WebsocketConnection* conn, HandshakeRequest* request);
     Result ReceiveHeaders(WebsocketConnection* conn);
     Result VerifyHeaders(WebsocketConnection* conn);
 
@@ -176,7 +185,7 @@ namespace dmWebsocket
     int     WSL_Init(wslay_event_context_ptr* ctx, ssize_t buffer_size, void* userctx);
     void    WSL_Exit(wslay_event_context_ptr ctx);
     int     WSL_Close(wslay_event_context_ptr ctx);
-    int     WSL_Poll(wslay_event_context_ptr ctx);
+    int     WSL_Poll(WebsocketConnection* conn);
     ssize_t WSL_RecvCallback(wslay_event_context_ptr ctx, uint8_t *buf, size_t len, int flags, void *user_data);
     ssize_t WSL_SendCallback(wslay_event_context_ptr ctx, const uint8_t *data, size_t len, int flags, void *user_data);
     void    WSL_OnMsgRecvCallback(wslay_event_context_ptr ctx, const struct wslay_event_on_msg_recv_arg *arg, void *user_data);

@@ -375,6 +375,44 @@ int wslay_event_queue_msg_ex(wslay_event_context_ptr ctx,
   return 0;
 }
 
+static int wslay_event_queue_pong(wslay_event_context_ptr ctx,
+                                 const uint8_t *msg, size_t length)
+{
+  struct wslay_event_msg arg;
+  int r;
+  if(!wslay_event_is_msg_queueable(ctx)) {
+    return WSLAY_ERR_NO_MORE_MSG;
+  }
+  /* RFC 6455 section 5.5.3 permits answering only the latest unanswered Ping.
+     Replace a queued automatic Pong, but never mutate an in-flight frame or
+     an explicitly queued Pong. This keeps receiving independent of sending. */
+  if(ctx->pending_pong) {
+    uint8_t *data = NULL;
+    if(length) {
+      data = (uint8_t*)malloc(length);
+      if(!data) {
+        return WSLAY_ERR_NOMEM;
+      }
+      memcpy(data, msg, length);
+    }
+    ctx->queued_msg_length -= ctx->pending_pong->data_length;
+    ctx->queued_msg_length += length;
+    free(ctx->pending_pong->data);
+    ctx->pending_pong->data = data;
+    ctx->pending_pong->data_length = length;
+    return 0;
+  }
+  arg.opcode = WSLAY_PONG;
+  arg.msg = msg;
+  arg.msg_length = length;
+  r = wslay_event_queue_msg(ctx, &arg);
+  if(r == 0) {
+    ctx->pending_pong = (struct wslay_event_omsg*)
+      wslay_queue_tail(ctx->send_ctrl_queue);
+  }
+  return r;
+}
+
 int wslay_event_queue_fragmented_msg
 (wslay_event_context_ptr ctx, const struct wslay_event_fragmented_msg *arg)
 {
@@ -730,11 +768,7 @@ int wslay_event_recv(wslay_event_context_ptr ctx)
                 return r;
               }
             } else if(ctx->imsg->opcode == WSLAY_PING) {
-              struct wslay_event_msg pong_arg;
-              pong_arg.opcode = WSLAY_PONG;
-              pong_arg.msg = msg;
-              pong_arg.msg_length = ctx->imsg->msg_length;
-              if((r = wslay_event_queue_msg(ctx, &pong_arg)) &&
+              if((r = wslay_event_queue_pong(ctx, msg, ctx->imsg->msg_length)) &&
                  r != WSLAY_ERR_NO_MORE_MSG) {
                 ctx->read_enabled = 0;
                 free(msg);
@@ -792,9 +826,14 @@ static struct wslay_event_omsg* wslay_event_send_ctrl_queue_pop
     while(!wslay_queue_empty(ctx->send_ctrl_queue)) {
       struct wslay_event_omsg *msg = (struct wslay_event_omsg *)wslay_queue_top(ctx->send_ctrl_queue);
       wslay_queue_pop(ctx->send_ctrl_queue);
+      if(ctx->pending_pong == msg) {
+        ctx->pending_pong = NULL;
+      }
       if(msg->opcode == WSLAY_CONNECTION_CLOSE) {
         return msg;
       } else {
+        --ctx->queued_msg_count;
+        ctx->queued_msg_length -= msg->data_length;
         wslay_event_omsg_free(msg);
       }
     }
@@ -802,6 +841,9 @@ static struct wslay_event_omsg* wslay_event_send_ctrl_queue_pop
   } else {
     struct wslay_event_omsg *msg = (struct wslay_event_omsg *)wslay_queue_top(ctx->send_ctrl_queue);
     wslay_queue_pop(ctx->send_ctrl_queue);
+    if(ctx->pending_pong == msg) {
+      ctx->pending_pong = NULL;
+    }
     return msg;
   }
 }

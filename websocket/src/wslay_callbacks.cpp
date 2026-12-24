@@ -55,10 +55,14 @@ int WSL_Close(wslay_event_context_ptr ctx)
     return 0;
 }
 
-int WSL_Poll(wslay_event_context_ptr ctx)
+int WSL_Poll(WebsocketConnection* conn)
 {
+    DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
+    // A readable peer or a large send queue must yield to updates and disconnects.
+    conn->m_ReceiveCallsLeft = 32;
+    conn->m_SendCallsLeft = 32;
     int r = 0;
-    if ((r = wslay_event_recv(ctx)) != 0 || (r = wslay_event_send(ctx)) != 0) {
+    if ((r = wslay_event_recv(conn->m_Ctx)) != 0 || (r = wslay_event_send(conn->m_Ctx)) != 0) {
         dmLogInfo("Websocket poll error: %s", WSL_ResultToString(r)); // expected during intentional disconnect
     }
     return r;
@@ -68,6 +72,15 @@ ssize_t WSL_RecvCallback(wslay_event_context_ptr ctx, uint8_t *buf, size_t len, 
 {
     WebsocketConnection* conn = (WebsocketConnection*)user_data;
     DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
+    // Let the main thread consume its batch before pulling more data. Automatic
+    // PONGs are coalesced inside WSlay; outgoing frames must not block receives.
+    // WSlay may still finish parsing its buffered frames before yielding.
+    if (conn->m_ReceiveCallsLeft == 0 || conn->m_Messages.Size() >= 256)
+    {
+        wslay_event_set_error(ctx, WSLAY_ERR_WOULDBLOCK);
+        return -1;
+    }
+    --conn->m_ReceiveCallsLeft;
 
     int r = -1; // received bytes if >=0, error if < 0
 
@@ -101,9 +114,16 @@ ssize_t WSL_SendCallback(wslay_event_context_ptr ctx, const uint8_t *data, size_
 {
     WebsocketConnection* conn = (WebsocketConnection*)user_data;
     DM_MUTEX_SCOPED_LOCK(conn->m_Mutex);
+    if (conn->m_SendCallsLeft == 0)
+    {
+        wslay_event_set_error(ctx, WSLAY_ERR_WOULDBLOCK);
+        return -1;
+    }
+    --conn->m_SendCallsLeft;
 
     int sent_bytes = 0;
-    dmSocket::Result socket_result = Send(conn, (const char*)data, len, &sent_bytes);
+    int length = len < 64 * 1024 ? len : 64 * 1024;
+    dmSocket::Result socket_result = Send(conn, (const char*)data, length, &sent_bytes);
 
     if (socket_result != dmSocket::RESULT_OK)
     {
